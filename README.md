@@ -1,3 +1,5 @@
+<img src="dronemap/web/logo.svg" alt="Logo DroneMap" width="96">
+
 # DroneMap
 
 Z videa z dronu složí leteckou mapu a položí ji přes satelitní podklad. Dělaný pro DJI Mini 2 SE s kamerou sklopenou kolmo dolů. Všechno se počítá ve vašem počítači, videa se nikam neposílají.
