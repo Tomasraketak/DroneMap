@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DroneMap · VoltinoLabs</title>
+<link rel="icon" href="/static/app-icon.png">
+<link rel="stylesheet" href="/static/vendor/maplibre-gl.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside class="panel">
+  <header class="brand">
+    <img src="/static/mark.png" alt="" width="34" height="34">
+    <span class="wordmark">Voltino<b>Labs</b></span>
+    <span class="product">DroneMap</span>
+  </header>
+
+  <div class="scroll">
+    <section>
+      <p class="kicker">Vaše lety</p>
+      <div id="empty" class="empty" hidden>
+        <h1>Mapa z vašeho dronu.</h1>
+        <p>Najeďte v mapě na místo letu a přidejte video natočené s kamerou kolmo dolů.</p>
+      </div>
+      <ul id="flights" class="flights"></ul>
+      <button id="add" class="btn primary wide" type="button">Přidat let</button>
+    </section>
+
+    <section>
+      <p class="kicker">Podklad</p>
+      <div class="segmented" role="radiogroup" aria-label="Mapový podklad">
+        <label><input type="radio" name="base" value="cuzk"><span>Ortofoto ČR</span></label>
+        <label><input type="radio" name="base" value="esri"><span>Satelit</span></label>
+        <label><input type="radio" name="base" value="osm"><span>Mapa</span></label>
+      </div>
+      <label class="field"><span>Krytí mapy z dronu <output id="opacityValue">100 %</output></span>
+        <input id="opacity" type="range" min="0" max="100" value="100"></label>
+      <form id="search" class="search" role="search">
+        <label class="field"><span>Najít místo</span><input id="query" type="search" placeholder="Obec, ulice nebo 49.0036, 14.7706" autocomplete="off"></label>
+        <button class="btn" type="submit">Najít</button>
+      </form>
+    </section>
+  </div>
+  <footer><span id="version"></span></footer>
+</aside>
+
+<main id="map" aria-label="Mapa"></main>
+
+<div id="placer" class="placer" role="region" aria-label="Umístění mapy" hidden>
+  <div>
+    <p class="kicker">Umístění · <span id="placerName"></span></p>
+    <p class="small">Tažením posouváte, za roh otáčíte a měníte velikost.</p>
+  </div>
+  <label class="field"><span>Natočení °</span><input id="rot" type="number" step="0.5" min="-360" max="360"></label>
+  <label class="field"><span>Velikost %</span><input id="scale" type="number" step="0.5" min="1" max="10000"></label>
+  <button id="placeCancel" class="btn" type="button">Zrušit</button>
+  <button id="placeSave" class="btn primary" type="button">Uložit</button>
+</div>
+
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <form id="form" method="dialog">
+    <p class="kicker">Nový let</p>
+    <h2 id="dialogTitle">Video z jednoho letu</h2>
+    <p class="muted">Kamera musí mířit kolmo dolů. Pokud dron rozdělil záznam na více souborů, vyberte je všechny.</p>
+    <div class="row">
+      <button id="pick" class="btn primary" type="button">Vybrat videa</button>
+      <label class="field grow"><span class="sr">Cesta k videu</span><input id="path" type="text" placeholder="nebo vložte cestu k souboru"></label>
+    </div>
+    <div id="videos"></div>
+    <div id="settings" hidden>
+      <label class="field"><span>Název</span><input id="name" type="text" maxlength="80"></label>
+      <div class="row">
+        <label class="field grow"><span>Výška letu v metrech</span><input id="height" type="number" min="5" max="1000" step="1"></label>
+        <label class="field grow"><span>Detail</span><select id="detail">
+          <option value="1">Plný (rozlišení videa)</option><option value="0.5">Poloviční (rychlejší)</option></select></label>
+      </div>
+      <p id="gpsNote" class="note"></p>
+    </div>
+    <p id="formError" class="error" role="alert"></p>
+    <div class="row end">
+      <button id="close" class="btn" type="button">Zrušit</button>
+      <button id="start" class="btn primary" type="submit" disabled>Vytvořit mapu</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm" aria-labelledby="confirmText">
+  <form method="dialog">
+    <h2 id="confirmText"></h2>
+    <p class="muted">Původní video na disku zůstane.</p>
+    <div class="row end"><button class="btn" value="">Ponechat</button><button class="btn danger" value="yes">Smazat</button></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script src="/static/vendor/maplibre-gl.js"></script>
+<script src="/static/app.js" type="module"></script>
+</body>
+</html>
