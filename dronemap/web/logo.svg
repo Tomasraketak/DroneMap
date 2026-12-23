@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="DroneMap">
+  <!-- Dron shora: čtyři rotory jsou výřezy jedné souvislé mapy s řekou, cestou a poli. -->
+  <clipPath id="r"><circle cx="150" cy="150" r="98"/><circle cx="362" cy="150" r="98"/><circle cx="150" cy="362" r="98"/><circle cx="362" cy="362" r="98"/></clipPath>
+  <rect width="512" height="512" rx="112" fill="#161826"/>
+  <g clip-path="url(#r)">
+    <rect width="512" height="512" fill="#f5a51c"/>
+    <path d="M0 0H512V60C400 70 330 130 256 190S90 270 60 512H0Z" fill="#ffcf7a"/>
+    <path d="M362 512V362L512 300V512Z" fill="#c77a0a"/>
+    <path d="M150 512 200 330 290 420V512Z" fill="#c77a0a"/>
+    <path d="M512 88C400 92 330 140 256 200S110 290 82 512" fill="none" stroke="#e9e9ed" stroke-width="46"/>
+    <path d="M225 512C290 400 400 330 512 292" fill="none" stroke="#161826" stroke-width="16"/>
+  </g>
+  <path d="M150 150 362 362M362 150 150 362" stroke="#161826" stroke-width="24" stroke-linecap="round"/>
+  <g fill="#161826"><circle cx="150" cy="150" r="21"/><circle cx="362" cy="150" r="21"/><circle cx="150" cy="362" r="21"/><circle cx="362" cy="362" r="21"/></g>
+  <rect x="206" y="206" width="100" height="100" rx="30" fill="#e9e9ed" stroke="#161826" stroke-width="16"/>
+  <circle cx="256" cy="256" r="24" fill="#161826"/>
+</svg>
