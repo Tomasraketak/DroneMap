@@ -158,7 +158,7 @@ class Store:
         lat, lon = geo.from_merc(centre)
         place = {"lat": lat, "lon": lon, "scale": 1.0, "rotation": 0.0}
         warnings, note = list(sol.warnings), None
-        stage("Dorovnání podle satelitu", 0.94, 1)
+        stage("Dorovnání podle satelitu", 0.92, 0.95)
         try:
             hit = satellite.align(self.dir(fid) / name, m, place, rough=not sol.fitted)
         except Exception:  # noqa: BLE001 – jen vylepšení, mapa platí i bez něj
@@ -166,7 +166,23 @@ class Store:
             hit = None
         if hit:
             place, source, moved = hit
-            if sol.anchor:
+            stage("Přesné ukotvení podle satelitu", 0.95, 0.98)
+            try:
+                n_gcps = satellite.refine_solution(sol, m, place, source=source)
+            except Exception:  # noqa: BLE001 – hrubé dorovnání stále platí
+                log.exception("Vícekotevní dorovnání selhalo")
+                n_gcps = 0
+            if n_gcps >= 3:
+                name2 = f"tiles-{int(time.time())}-gcp"
+                m = render.render(sol, self.dir(fid) / name2, stage("Překreslení dorovnané mapy", 0.98, 1))
+                m["dir"] = name2
+                render.forget(self.dir(fid) / name)
+                shutil.rmtree(self.dir(fid) / name, ignore_errors=True)
+                centre = geo.to_merc(*sol.anchor) + complex(*m["centre"]) / math.cos(math.radians(sol.anchor[0]))
+                lat, lon = geo.from_merc(centre)
+                place = {"lat": lat, "lon": lon, "scale": 1.0, "rotation": 0.0}
+                note = f"Dorovnáno podle {source} ({n_gcps} kotevních bodů)"
+            elif sol.anchor:
                 note = f"Dorovnáno podle {source} (posun {moved:.0f} m)"
             else:
                 note = f"Automaticky umístěno podle {source}"

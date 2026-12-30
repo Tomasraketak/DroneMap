@@ -333,3 +333,207 @@ def align(folder, m, place, margin=60.0, rough=False):
         if hit:
             return hit
     return _align_global(folder, m, place)
+
+
+def _filter_anchors(hits, B_cur, max_dev):
+    """Vyřadí lokální kotevní body, jejichž posun nesedí s okolními body."""
+    if len(hits) < 3:
+        return hits
+    idxs = np.array([h[0] for h in hits])
+    pos = B_cur[idxs]
+    shifts = np.array([h[1] - B_cur[h[0]] for h in hits])
+    keep = []
+    for k, h in enumerate(hits):
+        dists = np.abs(pos - pos[k])
+        order = np.argsort(dists)
+        nbrs = [j for j in order if dists[j] < 250.0][:6]
+        if len(nbrs) < 3:
+            nbrs = list(order[: min(5, len(hits))])
+        med = complex(float(np.median(shifts[nbrs].real)), float(np.median(shifts[nbrs].imag)))
+        if abs(shifts[k] - med) <= max_dev:
+            keep.append(h)
+    return keep
+
+
+def refine_solution(sol, m, place, source=None):
+    """Najde desítky lokálních kotevních bodů ze satelitu a společně vyrovná všechny snímky.
+
+    Odstraňuje prohnutí a zkreslení dlouhých tras bez GPS nebo při změně výšky.
+    Při úspěchu aktualizuje sol.A, sol.B, sol.anchor, sol.fitted a vrátí počet použitých bodů.
+    """
+    from . import mosaic
+
+    n = len(sol.frames)
+    if n < 3 or not sol.edges:
+        return 0
+    lat0, lon0 = place["lat"], place["lon"]
+    cos = math.cos(math.radians(lat0))
+    merc0 = geo.to_merc(lat0, lon0)
+    m_centre = complex(*m["centre"])
+    rot_c = place["scale"] * cmath.exp(1j * math.radians(place["rotation"]))
+    A_w0 = sol.A * rot_c
+    B_w0 = (sol.B - m_centre) * rot_c
+
+    fw, fh = sol.size
+    corners = np.array([complex(sx * fw / 2, sy * fh / 2) for sx in (-1, 1) for sy in (-1, 1)])
+    ext_w = A_w0[:, None] * corners + B_w0[:, None]
+    span_m = max(ext_w.real.max() - ext_w.real.min(), ext_w.imag.max() - ext_w.imag.min())
+    zoom = 18 if span_m < 1400 else 17
+    pad = 110.0 / cos
+    sources = _sources(lat0, lon0)
+    if source:
+        sources = sorted(sources, key=lambda s: s[0] != source)
+    got = None
+    for _, url in sources:
+        got = fetch(
+            url,
+            merc0.real + ext_w.real.min() / cos - pad,
+            merc0.imag + ext_w.imag.min() / cos - pad,
+            merc0.real + ext_w.real.max() / cos + pad,
+            merc0.imag + ext_w.imag.max() / cos + pad,
+            zoom,
+        )
+        if got:
+            break
+    if not got:
+        return 0
+    sat, origin, res = got
+    sat_m_per_px = res * cos
+    sat_gray = cv2.cvtColor(sat, cv2.COLOR_BGR2GRAY)
+    be = _edges(sat_gray)
+    bg = cv2.GaussianBlur(sat_gray.astype(np.float32), (0, 0), 3.0)
+    be2, bg2 = be * be, bg * bg
+    frame_cache = render.LRU(40, lambda i: mosaic.imread(sol.frames[i].path))
+
+    def match_one(idx, A_cur, B_cur, search_m, patch_r, rot_range, sc_range, min_r, min_z, try_sift):
+        lo, hi = max(0, idx - patch_r), min(n, idx + patch_r + 1)
+        sub = list(range(lo, hi))
+        sub_ext = A_cur[sub, None] * corners + B_cur[sub, None]
+        px_ext = (merc0 + sub_ext / cos - origin) / res
+        x0p = max(0, int(math.floor(px_ext.real.min())) - 4)
+        y0p = max(0, int(math.floor(px_ext.imag.min())) - 4)
+        x1p = min(sat.shape[1], int(math.ceil(px_ext.real.max())) + 4)
+        y1p = min(sat.shape[0], int(math.ceil(px_ext.imag.max())) + 4)
+        pw, ph = x1p - x0p, y1p - y0p
+        if pw < 36 or ph < 36:
+            return None
+        acc = np.zeros((ph, pw, 3), np.float32)
+        wsum = np.zeros((ph, pw), np.float32)
+        ones = np.ones((fh, fw), np.float32)
+        for j in sub:
+            img = frame_cache.get(j)
+            step_px = res * cos / A_cur[j]
+            off_px = ((origin + res * complex(x0p, y0p) - merc0) * cos - B_cur[j]) / A_cur[j] + complex(fw / 2, fh / 2)
+            M = geo.affine(step_px, off_px)
+            acc += cv2.warpAffine(img, M, (pw, ph), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) * \
+                cv2.warpAffine(ones, M, (pw, ph), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)[..., None]
+            wsum += cv2.warpAffine(ones, M, (pw, ph), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        ok = wsum > 0.5
+        if ok.sum() < 1200:
+            return None
+        patch = np.zeros((ph, pw, 3), np.uint8)
+        patch[ok] = np.clip(acc[ok] / wsum[ok][:, None], 0, 255).astype(np.uint8)
+        mg = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        mm = cv2.erode(ok.astype(np.uint8), np.ones((7, 7), np.uint8), borderValue=0)
+        if mm.sum() < 600:
+            return None
+
+        sp = int(search_m / sat_m_per_px)
+        sx0, sy0 = max(0, x0p - sp), max(0, y0p - sp)
+        sx1, sy1 = min(sat.shape[1], x1p + sp), min(sat.shape[0], y1p + sp)
+        b_px = (merc0 + B_cur[idx] / cos - origin) / res
+
+        if try_sift:
+            p, dp = _features(mg, mm * 255, nfeatures=2000)
+            q, dq = _features(sat_gray[sy0:sy1, sx0:sx1], nfeatures=3000)
+            mt = _ratio_match(cv2.BFMatcher(cv2.NORM_L2), dp, dq, 0.80)
+            if len(mt) >= 10:
+                fit = _similarity(p[mt[:, 0]], q[mt[:, 1]], 4.0, 10)
+                if fit:
+                    ka, kb, mask_ok = fit
+                    if 0.85 < abs(ka) < 1.18 and abs(cmath.phase(ka)) < math.radians(15):
+                        b_px_new = complex(sx0, sy0) + ka * (b_px - complex(x0p, y0p)) + kb
+                        b_world_new = (origin + res * b_px_new - merc0) * cos
+                        if abs(b_world_new - B_cur[idx]) <= search_m:
+                            return idx, b_world_new, 1.0, float(mask_ok.sum())
+
+        s = min(1.0, 260 / max(pw, ph))
+        if s < 0.95:
+            mg_s = cv2.resize(mg, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+            mm_s = (cv2.resize(mm, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8)
+            s_crop = cv2.resize(sat_gray[sy0:sy1, sx0:sx1], (max(1, round((sx1 - sx0) * s)), max(1, round((sy1 - sy0) * s))),
+                                interpolation=cv2.INTER_AREA)
+            be_c, bg_c = _edges(s_crop), cv2.GaussianBlur(s_crop.astype(np.float32), (0, 0), 3.0)
+        else:
+            s = 1.0
+            mg_s, mm_s = mg, mm
+            be_c, bg_c = be[sy0:sy1, sx0:sx1], bg[sy0:sy1, sx0:sx1]
+        ae = _edges(mg_s)
+        ag = cv2.GaussianBlur(mg_s.astype(np.float32), (0, 0), 3.0)
+        be2_c, bg2_c = be_c * be_c, bg_c * bg_c
+        h, w = ae.shape
+        if h >= be_c.shape[0] - 2 or w >= be_c.shape[1] - 2:
+            return None
+        centre_p = complex(w / 2, h / 2)
+        best = (-1.0, 0.0, 1 + 0j, (0, 0))
+        for rot in range(*rot_range):
+            for sc in sc_range:
+                kk = sc * cmath.exp(1j * math.radians(rot))
+                M = geo.affine(kk, centre_p - kk * centre_p)
+                ww = cv2.warpAffine(mm_s, M, (w, h)).astype(np.float32)
+                cnt = float(ww.sum())
+                if cnt < 350:
+                    continue
+                re = _ncc(be_c, be2_c, cv2.warpAffine(ae, M, (w, h)), ww, cnt)
+                rg = _ncc(bg_c, bg2_c, cv2.warpAffine(ag, M, (w, h)), ww, cnt)
+                if re is None or rg is None:
+                    continue
+                r = 0.6 * re + 0.4 * rg
+                _, top, _, loc = cv2.minMaxLoc(r)
+                z = (float(top) - float(r.mean())) / float(r.std() + 1e-6)
+                if top > best[0]:
+                    best = (float(top), z, kk, loc)
+        top, z, kk, loc = best
+        if top < min_r or z < min_z:
+            return None
+        p_local = (b_px - complex(x0p, y0p)) * s
+        p_rot = kk * (p_local - centre_p) + centre_p
+        b_px_new = complex(sx0, sy0) + (complex(loc[0], loc[1]) + p_rot) / s
+        b_world_new = (origin + res * b_px_new - merc0) * cos
+        return idx, b_world_new, top, z
+
+    A_cur, B_cur = A_w0.copy(), B_w0.copy()
+    used_anchors = 0
+    passes = [
+        # (max_samples, search_m, patch_r, rot_range, sc_range, min_r, min_z, max_dev, sigma, try_sift)
+        (25, 75.0, 2, (-12, 13, 3), (0.86, 0.93, 1.0, 1.07, 1.14), 0.25, 2.2, 25.0, 5.0, False),
+        (40, 22.0, 2, (-6, 7, 2), (0.93, 0.965, 1.0, 1.035, 1.07), 0.26, 2.0, 10.0, 2.0, True),
+    ]
+    for max_s, search_m, patch_r, rot_range, sc_range, min_r, min_z, max_dev, sigma, try_sift in passes:
+        step = max(1, n // max_s)
+        idxs = list(range(0, n, step))
+        if (n - 1) not in idxs:
+            idxs.append(n - 1)
+        with ThreadPoolExecutor(4) as pool:
+            hits = [h for h in pool.map(
+                lambda i: match_one(i, A_cur, B_cur, search_m, patch_r, rot_range, sc_range, min_r, min_z, try_sift),
+                idxs,
+            ) if h]
+        good = _filter_anchors(hits, B_cur, max_dev)
+        if len(good) < 3:
+            continue
+        prior = np.full(n, np.nan + 0j)
+        for idx, b_new, _, _ in good:
+            prior[idx] = b_new
+        A_try, B_try = mosaic.refine(sol, A_cur, B_cur, prior, sigma=sigma)
+        if not (np.all(np.isfinite(A_try)) and np.all(np.isfinite(B_try))):
+            continue
+        ratio_med = float(np.median(np.abs(A_try))) / max(float(np.median(np.abs(A_w0))), 1e-9)
+        if 0.4 < ratio_med < 2.5:
+            A_cur, B_cur = A_try, B_try
+            used_anchors = len(good)
+
+    if used_anchors < 3:
+        return 0
+    sol.A, sol.B, sol.anchor, sol.fitted = A_cur, B_cur, (lat0, lon0), True
+    return used_anchors

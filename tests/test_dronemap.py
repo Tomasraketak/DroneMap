@@ -172,7 +172,7 @@ def test_auto_satellite_align_rough(tmp_path, ground, monkeypatch):
     r = client.post("/api/flights", json={"videos": [{"path": str(video)}], "centre": [la0, lo0], "height": 120}, headers=HEADERS)
     f = wait(store, r.json["id"])
     assert f["state"] == "done", f["error"]
-    assert f["note"] and "Automaticky umístěno" in f["note"]
+    assert f["note"] and ("Automaticky umístěno" in f["note"] or "kotevních bodů" in f["note"])
     err, _ = compare(store, f, ground, similarity=False)
     assert err < 2.0
 

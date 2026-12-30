@@ -16,11 +16,11 @@ from scipy.sparse.linalg import spsolve
 
 from . import geo
 
-WORK_W = 1280  # šířka obrazu pro hledání bodů
+WORK_W = 1600  # šířka obrazu pro hledání bodů
 SAMPLE_HZ = 4
 STEP = 0.12  # nový snímek po posunu o 12 % šířky (cca 80% podélný překryv)
 FOV = 36 / 24  # šířka záběru / výška letu; objektiv Mini 2 SE odpovídá 24 mm
-PIXEL_SIGMA = 3.0  # px; náklon gimbalu a nerovný terén
+PIXEL_SIGMA = 2.5  # px; náklon gimbalu a nerovný terén
 GPS_SIGMA = 6.0  # m; titulky mívají jen 4 desetinná místa
 
 
@@ -60,6 +60,7 @@ class Solution:
     anchor: tuple | None  # lat, lon lokálního počátku; None bez GPS
     warnings: list = field(default_factory=list)
     fitted: bool = False
+    edges: list = field(default_factory=list)
 
 
 def imwrite(path, img, params=()):
@@ -118,16 +119,16 @@ def _ratio_match(matcher, d1, d2, ratio):
 def _match(fi, fj, i, j):
     m = _ratio_match(cv2.BFMatcher(cv2.NORM_L2), fi.desc.astype(np.float32), fj.desc.astype(np.float32), 0.75)
     p, q = fi.pts[m[:, 0]], fj.pts[m[:, 1]]
-    fit = _similarity(q, p, 4.0, 20)
+    fit = _similarity(q, p, 3.0, 20)
     if not fit:
         return None
     a, b, ok = fit
     if not 0.2 < abs(a) < 5.0 or ok.mean() < 0.2:
         return None
     p, q = p[ok], q[ok]
-    # Rovnoměrně rozprostřený vzorek bodů v obou snímcích (důležité při změně výšky).
-    cell_p = (p.real // 160).astype(int) * 1000 + (p.imag // 160).astype(int)
-    cell_q = (q.real // 160).astype(int) * 1000 + (q.imag // 160).astype(int)
+    # Hustý a rovnoměrně rozprostřený vzorek bodů v obou snímcích (důležité při změně výšky).
+    cell_p = (p.real // 100).astype(int) * 1000 + (p.imag // 100).astype(int)
+    cell_q = (q.real // 100).astype(int) * 1000 + (q.imag // 100).astype(int)
     keep = np.union1d(np.unique(cell_p, return_index=True)[1], np.unique(cell_q, return_index=True)[1])
     h, w = fi.small.shape[:2]
     s = w / WORK_W
@@ -146,7 +147,7 @@ def extract_frames(videos, tracks, out_dir, detail=1.0, progress=lambda f: None)
 
     videos: [{"path", "start", "end"}] v pořadí, v jakém vznikala.
     """
-    sift = cv2.SIFT_create(nfeatures=2500, contrastThreshold=0.02)
+    sift = cv2.SIFT_create(nfeatures=5000, contrastThreshold=0.015)
     orb = cv2.ORB_create(nfeatures=800, fastThreshold=8)
     hamming = cv2.BFMatcher(cv2.NORM_HAMMING)
     heights = np.concatenate([t.height for t in tracks]) if tracks else np.array([])
@@ -299,7 +300,7 @@ def _joint(A, B, edges, prior, sigma):
     g = np.flatnonzero(~np.isnan(prior.real))
     rows = np.concatenate([r, r, r, r, m + np.arange(len(g))])
     cols = np.concatenate([i, j, n + i, n + j, n + g])
-    for _ in range(8):
+    for _ in range(12):
         shift, rq = (B[i] - B[j]) / A[i], A[j] / A[i] * q
         res = p + shift - rq
         gap = B[g] - prior[g]
@@ -310,6 +311,14 @@ def _joint(A, B, edges, prior, sigma):
         if np.abs(x[:n]).max() < 1e-6:
             break
     return A, B
+
+
+def refine(sol, A_world, B_world, prior, sigma=3.0):
+    """Doladí polohy a měřítka snímků podle kotevních bodů ze satelitu (GCP)."""
+    if not sol.edges:
+        return A_world, B_world
+    A_new, B_new = _joint(A_world * sol.k, B_world, sol.edges, prior, sigma)
+    return A_new / sol.k, B_new
 
 
 def _fit_gps(z, g):
@@ -385,9 +394,9 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
                 d = np.where(ratio < 5.0, d, np.inf)
                 if not anchor:
                     d[~main] = np.inf
-                near = [j for j in np.argsort(np.where(np.isnan(d), np.inf, d))[:40] if d[j] < 0.85]
-                fwd = [j for j in near if j > i + 1][:6]
-                back = [j for j in near if j < i - 1][:6]
+                near = [j for j in np.argsort(np.where(np.isnan(d), np.inf, d))[:60] if d[j] < 0.90]
+                fwd = [j for j in near if j > i + 1][:10]
+                back = [j for j in near if j < i - 1][:10]
                 pairs |= {(i, j) for j in fwd} | {(j, i) for j in back}
             if rnd == 0 and not anchor:  # bez GPS mohou části navazovat kdekoliv
                 comps = _components(n, edges)
@@ -451,4 +460,4 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
                            np.ones(m + n), n) for ch in range(3)], 1)
     progress(1.0)
     return Solution(frames, A / k, B, np.exp(np.clip(gains, -0.7, 0.7)), size, k, anchor, warnings,
-                    bool(anchor and fitted))
+                    bool(anchor and fitted), edges)
