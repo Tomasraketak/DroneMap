@@ -313,12 +313,41 @@ def _joint(A, B, edges, prior, sigma):
     return A, B
 
 
-def refine(sol, A_world, B_world, prior, sigma=3.0):
+def refine(sol, A_world, B_world, prior, sigma=3.0, A_prior=None):
     """Doladí polohy a měřítka snímků podle kotevních bodů ze satelitu (GCP)."""
     if not sol.edges:
         return A_world, B_world
-    A_new, B_new = _joint(A_world * sol.k, B_world, sol.edges, prior, sigma)
-    return A_new / sol.k, B_new
+    A, B = A_world * sol.k, B_world.copy()
+    n = len(A)
+    i = np.concatenate([np.full(len(e.p), e.i) for e in sol.edges])
+    j = np.concatenate([np.full(len(e.p), e.j) for e in sol.edges])
+    p, q = np.concatenate([e.p for e in sol.edges]), np.concatenate([e.q for e in sol.edges])
+    m, r = len(p), np.arange(len(p))
+    g = np.flatnonzero(~np.isnan(prior.real))
+    if not len(g):
+        return A_world, B_world
+    has_a = A_prior is not None and np.any(~np.isnan(A_prior.real))
+    ga = np.flatnonzero(~np.isnan(A_prior.real)) if has_a else np.empty(0, int)
+    rows = np.concatenate([r, r, r, r, m + np.arange(len(g)), m + len(g) + np.arange(len(ga))])
+    cols = np.concatenate([i, j, n + i, n + j, n + g, ga])
+    # Husté snímkové body mají tisíce rovnic; Huberova váha udrží kotevní body silné i při větším počátečním posunu.
+    gcp_boost = max(4.0, len(p) / max(n * 8.0, 1.0))
+    for _ in range(15):
+        shift, rq = (B[i] - B[j]) / A[i], A[j] / A[i] * q
+        res = p + shift - rq
+        gap = B[g] - prior[g]
+        gap_a = np.log(A[ga] / (A_prior[ga] * sol.k)) if len(ga) else np.empty(0, complex)
+        vals = np.concatenate([rq - shift, -rq, 1 / A[i], -1 / A[i], np.ones(len(g)), np.ones(len(ga))])
+        w_gcp = gcp_boost / sigma**2 / np.maximum(1.0, np.abs(gap) / (3 * sigma))
+        # Měřítko a natočení z lokálního přichycení v jednotkách odpovídajících pixelovým rovnicím (|rq| ~ 0.2*WORK_W).
+        a_scale = (0.2 * WORK_W / PIXEL_SIGMA) ** 2
+        w_a = (gcp_boost * 0.25 * a_scale) / np.maximum(1.0, np.abs(gap_a) / 0.25) if len(ga) else np.empty(0, float)
+        w = np.concatenate([_robust(res) / PIXEL_SIGMA**2, w_gcp, w_a])
+        x = _lsq(rows, cols, vals, -np.concatenate([res, gap, gap_a]), w, 2 * n)
+        A, B = A * np.exp(x[:n]), B + x[n:]
+        if np.abs(x[:n]).max() < 1e-6:
+            break
+    return A / sol.k, B
 
 
 def _fit_gps(z, g):
