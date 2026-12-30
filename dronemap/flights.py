@@ -159,8 +159,9 @@ class Store:
         place = {"lat": lat, "lon": lon, "scale": 1.0, "rotation": 0.0}
         warnings, note = list(sol.warnings), None
         stage("Dorovnání podle satelitu", 0.92, 0.95)
+        start_offset = (sol.B[0] - complex(*m["centre"])) if (not sol.anchor and loc and len(sol.B)) else None
         try:
-            hit = satellite.align(self.dir(fid) / name, m, place, rough=not sol.fitted)
+            hit = satellite.align(self.dir(fid) / name, m, place, rough=not sol.fitted, start_offset=start_offset)
         except Exception:  # noqa: BLE001 – jen vylepšení, mapa platí i bez něj
             log.exception("Dorovnání selhalo")
             hit = None

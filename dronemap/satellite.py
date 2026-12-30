@@ -180,13 +180,13 @@ def _align_local(folder, m, place, margin=60.0):
     return None
 
 
-def _align_global(folder, m, place):
+def _align_global(folder, m, place, start_offset=None):
     """Plně automatické hledání přes 360°, měřítka a širší okolí (bez znalosti natočení a výšky)."""
     lat, lon = place["lat"], place["lon"]
     cos = math.cos(math.radians(lat))
     z0 = geo.to_merc(lat, lon)
     diag_m = math.hypot(m["width"], m["height"]) * m["gsd"] * place["scale"]
-    radius = max(450.0, min(800.0, 0.8 * diag_m))
+    radius = max(550.0, min(850.0, 0.85 * diag_m))
     pad = radius / cos
     zoom = 17 if radius <= 750 else 16
 
@@ -231,7 +231,7 @@ def _align_global(folder, m, place):
         bg = cv2.GaussianBlur(sat_small.astype(np.float32), (0, 0), 2.5)
         be2, bg2 = be * be, bg * bg
 
-        scales = [0.25, 0.32, 0.40, 0.50, 0.63, 0.78, 0.98, 1.22, 1.55]
+        scales = [0.25, 0.32, 0.40, 0.50, 0.63, 0.78, 0.98, 1.22, 1.55, 1.95, 2.45]
         rots = list(range(0, 360, 6))
         scaled = {}
         for sc in scales:
@@ -248,52 +248,114 @@ def _align_global(folder, m, place):
         if not scaled:
             continue
 
-        def eval_one(args):
-            sc, rot = args
-            me, mgl, mm = scaled[sc]
-            h, w = me.shape
-            rad = math.radians(rot)
-            c, s = math.cos(rad), math.sin(rad)
-            nw = int(math.ceil(abs(w * c) + abs(h * s))) + 2
-            nh = int(math.ceil(abs(w * s) + abs(h * c))) + 2
-            if nw >= be.shape[1] - 4 or nh >= be.shape[0] - 4:
-                return -1.0, 0.0, sc, rot, (0, 0), (nw, nh)
-            M = np.array([[c, -s, nw / 2 - (c * w / 2 - s * h / 2)],
-                          [s, c, nh / 2 - (s * w / 2 + c * h / 2)]], np.float64)
-            ww = cv2.warpAffine(mm, M, (nw, nh), flags=cv2.INTER_NEAREST).astype(np.float32)
-            n = float(ww.sum())
-            if n < 80:
-                return -1.0, 0.0, sc, rot, (0, 0), (nw, nh)
-            re = _ncc(be, be2, cv2.warpAffine(me, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, n)
-            rg = _ncc(bg, bg2, cv2.warpAffine(mgl, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, n)
-            if re is None or rg is None:
-                return -1.0, 0.0, sc, rot, (0, 0), (nw, nh)
-            r = 0.5 * re + 0.5 * rg
-            _, top, _, loc = cv2.minMaxLoc(r)
-            z = (float(top) - float(r.mean())) / float(r.std() + 1e-6)
-            return float(top), z, sc, rot, loc, (nw, nh)
+        z0_px = (z0 - origin) / res * s_sat
+        max_start_px = 180.0 / coarse_res
 
-        grid = [(sc, rot) for sc in scaled for rot in rots]
-        with ThreadPoolExecutor(4) as pool:
-            results = list(pool.map(eval_one, grid))
+        def run_coarse(use_start):
+            def eval_one(args):
+                sc, rot = args
+                me, mgl, mm = scaled[sc]
+                h, w = me.shape
+                rad = math.radians(rot)
+                c, s = math.cos(rad), math.sin(rad)
+                nw = int(math.ceil(abs(w * c) + abs(h * s))) + 2
+                nh = int(math.ceil(abs(w * s) + abs(h * c))) + 2
+                if nw >= be.shape[1] - 4 or nh >= be.shape[0] - 4:
+                    return -1.0, 0.0, 0.0, sc, rot, (0, 0), (nw, nh)
+                M = np.array([[c, -s, nw / 2 - (c * w / 2 - s * h / 2)],
+                              [s, c, nh / 2 - (s * w / 2 + c * h / 2)]], np.float64)
+                ww = cv2.warpAffine(mm, M, (nw, nh), flags=cv2.INTER_NEAREST).astype(np.float32)
+                n = float(ww.sum())
+                if n < 80:
+                    return -1.0, 0.0, 0.0, sc, rot, (0, 0), (nw, nh)
+                re = _ncc(be, be2, cv2.warpAffine(me, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, n)
+                rg = _ncc(bg, bg2, cv2.warpAffine(mgl, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, n)
+                if re is None or rg is None:
+                    return -1.0, 0.0, 0.0, sc, rot, (0, 0), (nw, nh)
+                r = 0.5 * re + 0.5 * rg
+                rmean, rstd = float(r.mean()), float(r.std() + 1e-6)
+                if use_start:
+                    exp_loc = z0_px - complex(nw / 2, nh / 2) - start_offset * place["scale"] * sc * cmath.exp(1j * rad) / coarse_res
+                    x0r = max(0, int(math.floor(exp_loc.real - max_start_px)))
+                    y0r = max(0, int(math.floor(exp_loc.imag - max_start_px)))
+                    x1r = min(r.shape[1], int(math.ceil(exp_loc.real + max_start_px)))
+                    y1r = min(r.shape[0], int(math.ceil(exp_loc.imag + max_start_px)))
+                    if x1r <= x0r or y1r <= y0r:
+                        return -1.0, 0.0, 0.0, sc, rot, (0, 0), (nw, nh)
+                    _, top, _, loc_sub = cv2.minMaxLoc(r[y0r:y1r, x0r:x1r])
+                    loc = (loc_sub[0] + x0r, loc_sub[1] + y0r)
+                else:
+                    _, top, _, loc = cv2.minMaxLoc(r)
+                z = (float(top) - rmean) / rstd
+                # Váha podle odmocniny měřítka (n^0.25), aby malá měřítka nepřebíjela správnou velikost.
+                snr = float(top) * (n ** 0.25)
+                return float(top), z, snr, sc, rot, loc, (nw, nh)
 
-        # Vybereme několik nejlepších odlišných kandidátů podle z-skóre a ověříme je jemněji.
-        results.sort(key=lambda x: x[1], reverse=True)
+            grid = [(sc, rot) for sc in scaled for rot in rots]
+            with ThreadPoolExecutor(4) as pool:
+                return list(pool.map(eval_one, grid))
+
+        results = run_coarse(use_start=start_offset is not None)
+        if start_offset is not None and not any(t >= 0.20 and z >= 2.0 for t, z, *_ in results):
+            results = run_coarse(use_start=False)
+
+        # Vybereme špičkové kandidáty podle SNR (top * n^0.25) i podle z-skóre.
         cands = []
-        for top, z, sc, rot, loc, (nw, nh) in results:
-            if top < 0.15 or z < 2.5:
-                continue
-            cm = origin + res * complex((loc[0] + nw / 2) / s_sat, (loc[1] + nh / 2) / s_sat)
-            if all(abs(cm - c[0]) * cos > 40 or abs(((rot - c[2] + 180) % 360) - 180) > 18 for c in cands):
-                cands.append((cm, sc, rot, top, z))
-            if len(cands) >= 5:
-                break
+        for key_fn, limit in ((lambda x: x[2], 8), (lambda x: x[1], 12)):
+            for top, z, snr, sc, rot, loc, (nw, nh) in sorted(results, key=key_fn, reverse=True):
+                if top < 0.15 or z < 2.0:
+                    continue
+                cm = origin + res * complex((loc[0] + nw / 2) / s_sat, (loc[1] + nh / 2) / s_sat)
+                if all(abs(cm - c[0]) * cos > 40 or abs(((rot - c[2] + 180) % 360) - 180) > 18 for c in cands):
+                    cands.append((cm, sc, rot, top, z))
+                if len(cands) >= limit:
+                    break
 
-        best_hit = None
+        # 3. Rychlé ověření všech kandidátů přímo na staženém snímku (bez dalších dotazů).
+        fe = _edges(sat_gray)
+        fg = cv2.GaussianBlur(sat_gray.astype(np.float32), (0, 0), 3.0)
+        fe2, fg2 = fe * fe, fg * fg
+        verified = []
         for cm, sc, rot, _, _ in cands:
             la, lo = geo.from_merc(cm)
             cand = {"lat": la, "lon": lo, "scale": place["scale"] * sc, "rotation": (rot + 180) % 360 - 180}
-            # Ověření na detailnějším snímku přes _by_edges.
+            f = prev_m_per_px * sc / sat_m_per_px
+            tw, th = max(8, round(prev.shape[1] * f)), max(8, round(prev.shape[0] * f))
+            rad = math.radians(rot)
+            c, s = math.cos(rad), math.sin(rad)
+            nw, nh = int(math.ceil(abs(tw * c) + abs(th * s))) + 2, int(math.ceil(abs(tw * s) + abs(th * c))) + 2
+            cx_s, cy_s = int((cm.real - origin.real) / res), int((cm.imag - origin.imag) / res)
+            mp = int(45.0 / sat_m_per_px)
+            x0c, y0c = max(0, cx_s - nw // 2 - mp), max(0, cy_s - nh // 2 - mp)
+            x1c, y1c = min(sat.shape[1], cx_s + nw // 2 + mp), min(sat.shape[0], cy_s + nh // 2 + mp)
+            if x1c - x0c <= nw + 2 or y1c - y0c <= nh + 2:
+                continue
+            mg = cv2.resize(mine_gray, (tw, th), interpolation=cv2.INTER_AREA)
+            mm = cv2.erode((cv2.resize(mine_mask, (tw, th), interpolation=cv2.INTER_AREA) > 0.5).astype(np.uint8),
+                           np.ones((5, 5), np.uint8), borderValue=0)
+            me, mgl = _edges(mg), cv2.GaussianBlur(mg.astype(np.float32), (0, 0), 3.0)
+            M = np.array([[c, -s, nw / 2 - (c * tw / 2 - s * th / 2)],
+                          [s, c, nh / 2 - (s * tw / 2 + c * th / 2)]], np.float64)
+            ww = cv2.warpAffine(mm, M, (nw, nh), flags=cv2.INTER_NEAREST).astype(np.float32)
+            cnt = float(ww.sum())
+            if cnt < 300:
+                continue
+            re = _ncc(fe[y0c:y1c, x0c:x1c], fe2[y0c:y1c, x0c:x1c], cv2.warpAffine(me, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, cnt)
+            rg = _ncc(fg[y0c:y1c, x0c:x1c], fg2[y0c:y1c, x0c:x1c], cv2.warpAffine(mgl, M, (nw, nh), flags=cv2.INTER_LINEAR), ww, cnt)
+            if re is None or rg is None:
+                continue
+            rm = 0.65 * re + 0.35 * rg
+            _, top, _, loc = cv2.minMaxLoc(rm)
+            cm_ref = origin + res * complex(x0c + loc[0] + nw / 2, y0c + loc[1] + nh / 2)
+            la_r, lo_r = geo.from_merc(cm_ref)
+            cand_ref = {"lat": la_r, "lon": lo_r, "scale": cand["scale"], "rotation": cand["rotation"]}
+            verified.append((float(top) * (cnt ** 0.25), float(top), cand_ref))
+
+        verified.sort(key=lambda x: x[0], reverse=True)
+
+        # 4. Detailní doladění nejlepších 2 ověřených kandidátů na zoom 18.
+        best_hit = None
+        for snr_v, _, cand in verified[:2]:
             x0c, y0c, x1c, y1c = render.bounds(m, cand)
             p2 = 90.0 / cos
             z_fine = min(18, math.floor(math.log2(2 * geo.HALF / 256 / (max(x1c - x0c, y1c - y0c) / 2800))))
@@ -316,23 +378,24 @@ def _align_global(folder, m, place):
             la2, lo2 = geo.from_merc(new)
             rot2 = (cand["rotation"] + math.degrees(cmath.phase(k)) + 180) % 360 - 180
             refined = {"lat": la2, "lon": lo2, "scale": cand["scale"] * abs(k), "rotation": rot2}
-            if best_hit is None or score_val > best_hit[0]:
-                best_hit = (score_val, refined)
+            rank = score_val * math.sqrt(max(refined["scale"], 0.1))
+            if best_hit is None or rank > best_hit[0]:
+                best_hit = (rank, score_val, refined)
 
-        if best_hit is not None and best_hit[0] >= 0.28:
-            final = best_hit[1]
+        if best_hit is not None and best_hit[1] >= 0.28:
+            final = best_hit[2]
             moved = abs(geo.to_merc(final["lat"], final["lon"]) - z0) * cos
             return final, name, moved
     return None
 
 
-def align(folder, m, place, margin=60.0, rough=False):
+def align(folder, m, place, margin=60.0, rough=False, start_offset=None):
     """Najde lepší umístění. Vrací (umístění, popis podkladu, posun v m) nebo None."""
     if not rough:
         hit = _align_local(folder, m, place, margin=margin)
         if hit:
             return hit
-    return _align_global(folder, m, place)
+    return _align_global(folder, m, place, start_offset=start_offset)
 
 
 def _filter_anchors(hits, B_cur, max_dev):
