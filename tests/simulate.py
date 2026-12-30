@@ -27,16 +27,19 @@ def lawnmower(w, h, gap, speed=8.0, hz=10, yaw=0.0):
 
 
 def fly(ground, res, pos, out, lat0, lon0, height=80.0, size=(1280, 720), hz=10, heading=0.0, seed=0, gps=True,
-        bias=3 + 2j, takeoff=0):
+        bias=3 + 2j, takeoff=0, alt_range=None):
     """ground: obraz terénu na sever, res m/px, střed = lat0/lon0. Vrací skutečné polohy (čas, poloha, natočení, výška)."""
     rng = np.random.default_rng(seed)
     w, h = size
     n = len(pos)
     smooth = lambda s, k=25: np.convolve(rng.normal(size=n + k - 1), np.ones(k) / math.sqrt(k), "valid") * s
     yaw = np.radians(heading + smooth(1.5) + np.cumsum(smooth(0.03)))
-    alt = height + smooth(1.0)
+    if alt_range is not None:
+        alt = np.linspace(alt_range[0], alt_range[1], n) + smooth(1.0)
+    else:
+        alt = height + smooth(1.0)
     if takeoff:
-        alt[:takeoff] = np.linspace(3, height, takeoff)
+        alt[:takeoff] = np.linspace(3, alt[takeoff], takeoff)
     pitch, roll, light = np.radians(smooth(0.3)), np.radians(smooth(0.3)), 1 + smooth(0.06)
     gc = np.array([ground.shape[1] / 2, ground.shape[0] / 2])
     srt = out.with_suffix(".tmp.srt")

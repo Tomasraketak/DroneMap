@@ -85,7 +85,7 @@ def compare(store, f, ground, similarity=False):
 
 
 def test_gps_flight_end_to_end(tmp_path, ground, monkeypatch):
-    monkeypatch.setattr(satellite, "align", lambda *a: None)  # test běží bez internetu
+    monkeypatch.setattr(satellite, "align", lambda *a, **kw: None)  # test běží bez internetu
     video, store, client = make(tmp_path, ground, takeoff=20)
     info = client.post("/api/probe", json={"paths": [str(video)]}, headers=HEADERS).json["videos"][0]
     assert info["gps"] > 10 and info["altitude"] == pytest.approx(80, abs=5)
@@ -119,7 +119,15 @@ def test_gps_flight_end_to_end(tmp_path, ground, monkeypatch):
     assert not store.dir(f["id"]).exists()
 
 
-def test_flight_without_gps(tmp_path, ground):
+def test_location_parsing():
+    assert telemetry.parse_location("location=+48.9901+14.7590\n") == pytest.approx((48.9901, 14.7590))
+    assert telemetry.parse_location("foo=1\nlocation=+49.0500-14.8000+450.5/\n") == pytest.approx((49.05, -14.8))
+    assert telemetry.parse_location("location=+0.0000+0.0000\n") is None
+    assert telemetry.parse_location("bez polohy") is None
+
+
+def test_flight_without_gps(tmp_path, ground, monkeypatch):
+    monkeypatch.setattr(satellite, "align", lambda *a, **kw: None)  # test běží bez internetu
     video, store, client = make(tmp_path, ground, gps=False, heading=25)
     r = client.post("/api/flights", json={"videos": [{"path": str(video)}], "centre": [LAT, LON], "height": 80}, headers=HEADERS)
     f = wait(store, r.json["id"])
@@ -127,6 +135,46 @@ def test_flight_without_gps(tmp_path, ground):
     assert not f["gps"] and f["place"]["lat"] == pytest.approx(LAT)
     inner, a = compare(store, f, ground, similarity=True)
     assert inner < 0.4 and abs(a) == pytest.approx(1, abs=0.05)
+
+
+def test_variable_altitude_flight(tmp_path, ground, monkeypatch):
+    monkeypatch.setattr(satellite, "align", lambda *a, **kw: None)  # test běží bez internetu
+    video, store, client = make(tmp_path, ground, alt_range=(45.0, 110.0), takeoff=10)
+    r = client.post("/api/flights", json={"videos": [{"path": str(video)}], "centre": [0, 0]}, headers=HEADERS)
+    f = wait(store, r.json["id"])
+    assert f["state"] == "done", f["error"]
+    assert f["gps"] and f["mosaic"]["area"] > 18_000
+    inner, a = compare(store, f, ground, similarity=True)
+    assert inner < 0.5
+    assert abs(a) == pytest.approx(1, abs=0.05)
+
+
+def test_auto_satellite_align_rough(tmp_path, ground, monkeypatch):
+    """Plně automatické dorovnání bez znalosti natočení, měřítka a přesné polohy."""
+    cos = math.cos(math.radians(LAT))
+    merc0 = geo.to_merc(LAT, LON)
+    origin_g = merc0 - RES / cos * complex(SIDE / 2, SIDE / 2)
+
+    def fake_fetch(url, x0, y0, x1, y1, zoom):
+        res = geo.tile_res(zoom)
+        w = max(64, int(round((x1 - x0) / res)))
+        h = max(64, int(round((y1 - y0) / res)))
+        # Zobrazíme umělý terén na požadovaný obdélník v mercatoru.
+        M = np.array([[res * cos / RES, 0.0, (x0 - origin_g.real) * cos / RES],
+                      [0.0, res * cos / RES, (y0 - origin_g.imag) * cos / RES]], np.float64)
+        sat = cv2.warpAffine(ground, M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        return sat, complex(x0, y0), res
+
+    monkeypatch.setattr(satellite, "fetch", fake_fetch)
+    video, store, client = make(tmp_path, ground, gps=False, heading=135)
+    # Záměrně posunutý střed o ~60 m a chybná výška (120 m místo 80 m -> měřítko 1.5x mimo) + neznámé natočení 135°.
+    la0, lo0 = geo.from_merc(merc0 + complex(50, -40) / cos)
+    r = client.post("/api/flights", json={"videos": [{"path": str(video)}], "centre": [la0, lo0], "height": 120}, headers=HEADERS)
+    f = wait(store, r.json["id"])
+    assert f["state"] == "done", f["error"]
+    assert f["note"] and "Automaticky umístěno" in f["note"]
+    err, _ = compare(store, f, ground, similarity=False)
+    assert err < 2.0
 
 
 def test_guard_and_validation(tmp_path):

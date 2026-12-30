@@ -59,6 +59,7 @@ class Solution:
     k: float  # uložený pixel / pracovní pixel
     anchor: tuple | None  # lat, lon lokálního počátku; None bez GPS
     warnings: list = field(default_factory=list)
+    fitted: bool = False
 
 
 def imwrite(path, img, params=()):
@@ -121,12 +122,13 @@ def _match(fi, fj, i, j):
     if not fit:
         return None
     a, b, ok = fit
-    if not 0.4 < abs(a) < 2.5 or ok.mean() < 0.2:
+    if not 0.2 < abs(a) < 5.0 or ok.mean() < 0.2:
         return None
     p, q = p[ok], q[ok]
-    # Rovnoměrně rozprostřený vzorek bodů, ať jeden strom nepřeváží celý snímek.
-    cell = (p.real // 160).astype(int) * 1000 + (p.imag // 160).astype(int)
-    _, keep = np.unique(cell, return_index=True)
+    # Rovnoměrně rozprostřený vzorek bodů v obou snímcích (důležité při změně výšky).
+    cell_p = (p.real // 160).astype(int) * 1000 + (p.imag // 160).astype(int)
+    cell_q = (q.real // 160).astype(int) * 1000 + (q.imag // 160).astype(int)
+    keep = np.union1d(np.unique(cell_p, return_index=True)[1], np.unique(cell_q, return_index=True)[1])
     h, w = fi.small.shape[:2]
     s = w / WORK_W
 
@@ -149,8 +151,8 @@ def extract_frames(videos, tracks, out_dir, detail=1.0, progress=lambda f: None)
     hamming = cv2.BFMatcher(cv2.NORM_HAMMING)
     heights = np.concatenate([t.height for t in tracks]) if tracks else np.array([])
     heights = heights[np.isfinite(heights)]
-    # Vzlet a přistání: nízko nad zemí nesedí měřítko a do mapy nepatří.
-    min_h = 0.6 * float(np.percentile(heights, 75)) if len(heights) else 0.0
+    # Vzlet a přistání: těsně nad zemí nesedí měřítko, ale proměnlivá výška za letu je v pořádku.
+    min_h = min(15.0, 0.5 * float(np.percentile(heights, 75))) if len(heights) else 0.0
 
     infos = [probe(v["path"]) for v in videos]
     if len({(i["width"], i["height"]) for i in infos}) > 1:
@@ -345,6 +347,14 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
         known = heights[np.isfinite(heights) & (heights > 5)]
         alt = height or (float(np.median(known)) if len(known) else 100.0)
         px = alt * FOV / WORK_W  # metry na pracovní pixel podle výšky letu
+
+        def alt_scale(c, A_arr):
+            h_c = heights[c]
+            ok_h = np.isfinite(h_c) & (h_c > 5)
+            if ok_h.any() and height is None:
+                return float(np.median((h_c[ok_h] * FOV / WORK_W) / np.abs(A_arr[c[ok_h]]))) + 0j
+            return px / np.median(np.abs(A_arr[c])) + 0j
+
         tried = {(e.i, e.j) for e in edges}
         for rnd in range(3):
             A, B = _average(n, edges)
@@ -355,24 +365,27 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
                 if anchor and len(gc) >= 3 and _extent(gps[gc]) > 60 and _extent(B[gc]) > 0:
                     a, b = _fit_gps(B[gc], gps[gc])
                 elif anchor:
-                    a = px / np.median(np.abs(A[c])) + 0j
+                    a = alt_scale(c, A)
                     b = np.median((gps[gc] - a * B[gc]).real) + 1j * np.median((gps[gc] - a * B[gc]).imag) \
                         if len(gc) else complex(math.nan, math.nan)
                 else:
-                    a, b = px / np.median(np.abs(A[c])) + 0j, 0j
+                    a, b = alt_scale(c, A), 0j
                 pos[c], scale[c] = a * B[c] + b, np.abs(a * A[c])
                 A[c], B[c] = a * A[c], pos[c]
-            # Snímky, které by se podle odhadu měly překrývat (vedlejší řada, návrat).
+            # Snímky, které by se podle odhadu měly překrývat (vedlejší řada, návrat, jiná výška).
             main = np.zeros(n, bool)
             main[_components(n, edges)[0]] = True
             pairs = set()
             for i in range(n):
                 if np.isnan(pos[i].real) or (not anchor and not main[i]):
                     continue
-                d = np.abs(pos - pos[i]) / (scale[i] * WORK_W)
+                span = 0.5 * (scale + scale[i]) * WORK_W
+                d = np.abs(pos - pos[i]) / np.maximum(span, 1e-6)
+                ratio = np.maximum(scale / max(scale[i], 1e-9), scale[i] / np.maximum(scale, 1e-9))
+                d = np.where(ratio < 5.0, d, np.inf)
                 if not anchor:
                     d[~main] = np.inf
-                near = [j for j in np.argsort(np.where(np.isnan(d), np.inf, d))[:40] if d[j] < 0.75]
+                near = [j for j in np.argsort(np.where(np.isnan(d), np.inf, d))[:40] if d[j] < 0.85]
                 fwd = [j for j in near if j > i + 1][:6]
                 back = [j for j in near if j < i - 1][:6]
                 pairs |= {(i, j) for j in fwd} | {(j, i) for j in back}
@@ -398,7 +411,7 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
         warnings.append(f"Do mapy se podařilo zapojit {len(idx)} z {n} snímků. Zbytek nenavazoval.")
     new = {int(o): m for m, o in enumerate(idx)}
     edges = [Edge(new[e.i], new[e.j], e.a, e.b, e.p, e.q, e.ratio) for e in edges if e.i in new and e.j in new]
-    frames, gps, has, n = [frames[x] for x in idx], gps[idx], has[idx], len(idx)
+    frames, gps, has, heights, n = [frames[x] for x in idx], gps[idx], has[idx], heights[idx], len(idx)
 
     for attempt in range(2):
         A, B = _average(n, edges)
@@ -410,16 +423,16 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
                 a, b = _fit_gps(B[gc], gps[gc])
             else:
                 fitted = False
-                a = px / np.median(np.abs(A[c])) + 0j
+                a = alt_scale(c, A)
                 b = np.mean(gps[gc] - a * B[gc]) if len(gc) else -a * np.mean(B[c])
             A[c], B[c] = a * A[c], a * B[c] + b
-        pixel = float(np.median(np.abs(A)))
         prior = np.where(has, gps, np.nan + 0j) if anchor and fitted else B.copy()
         sigma = GPS_SIGMA if anchor and fitted else max(_extent(B) * 0.2, 1.0)
         A, B = _joint(A, B, edges, prior, sigma)
-        # Falešné shody (opakující se pole, střechy) poznáme podle velké odchylky.
-        err = np.array([np.median(np.abs(A[e.i] * e.p + B[e.i] - A[e.j] * e.q - B[e.j])) for e in edges])
-        good = err < max(0.03 * WORK_W * pixel, 4 * float(np.median(err)))
+        # Falešné shody (opakující se pole, střechy) poznáme podle velké odchylky v pixelech.
+        edge_px = np.array([0.5 * (abs(A[e.i]) + abs(A[e.j])) for e in edges])
+        err = np.array([np.median(np.abs(A[e.i] * e.p + B[e.i] - A[e.j] * e.q - B[e.j])) for e in edges]) / np.maximum(edge_px, 1e-9)
+        good = err < max(0.03 * WORK_W, 4 * float(np.median(err)))
         pruned = [e for e, ok in zip(edges, good) if ok]
         if attempt or good.all() or len(_components(n, pruned)) != len(_components(n, edges)):
             break
@@ -437,4 +450,5 @@ def solve(frames, size, k, height=None, progress=lambda f: None):
     gains = np.stack([_lsq(rows, cols, vals, np.concatenate([[-e.ratio[ch] for e in edges], np.zeros(n)]),
                            np.ones(m + n), n) for ch in range(3)], 1)
     progress(1.0)
-    return Solution(frames, A / k, B, np.exp(np.clip(gains, -0.7, 0.7)), size, k, anchor, warnings)
+    return Solution(frames, A / k, B, np.exp(np.clip(gains, -0.7, 0.7)), size, k, anchor, warnings,
+                    bool(anchor and fitted))

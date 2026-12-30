@@ -137,33 +137,42 @@ class Store:
                 raise mosaic.MosaicError(f"Video {v['path']} už na disku není.")
         stage("Čtení GPS z videa", 0, 0.01)
         tracks = [telemetry.read_track(v["path"]) for v in f["videos"]]
+        loc = None
+        if not any(len(t) for t in tracks):
+            for v in f["videos"]:
+                loc = telemetry.read_location(v["path"])
+                if loc:
+                    break
         step = stage("Výběr snímků z videa", 0.01, 0.5)
         frames, size, k = mosaic.extract_frames(f["videos"], tracks, frames_dir, f["detail"], step)
         step = stage("Skládání snímků k sobě", 0.5, 0.7)
         sol = mosaic.solve(frames, size, k, f["height"], step)
-        step = stage("Kreslení mapy", 0.7, 0.96)
+        step = stage("Kreslení mapy", 0.7, 0.94)
         name = f"tiles-{int(time.time())}"
         m = render.render(sol, self.dir(fid) / name, step)
         old, m["dir"] = f.get("mosaic"), name
-        lat, lon = sol.anchor or f["centre"]
+        lat, lon = sol.anchor or loc or f["centre"]
         centre = geo.to_merc(lat, lon)
         if sol.anchor:
             centre += complex(*m["centre"]) / math.cos(math.radians(lat))
         lat, lon = geo.from_merc(centre)
         place = {"lat": lat, "lon": lon, "scale": 1.0, "rotation": 0.0}
         warnings, note = list(sol.warnings), None
-        if sol.anchor:
-            stage("Dorovnání podle satelitu", 0.96, 1)
-            try:
-                hit = satellite.align(self.dir(fid) / name, m, place)
-            except Exception:  # noqa: BLE001 – jen vylepšení, mapa platí i bez něj
-                log.exception("Dorovnání selhalo")
-                hit = None
-            if hit:
-                place, source, moved = hit
+        stage("Dorovnání podle satelitu", 0.94, 1)
+        try:
+            hit = satellite.align(self.dir(fid) / name, m, place, rough=not sol.fitted)
+        except Exception:  # noqa: BLE001 – jen vylepšení, mapa platí i bez něj
+            log.exception("Dorovnání selhalo")
+            hit = None
+        if hit:
+            place, source, moved = hit
+            if sol.anchor:
                 note = f"Dorovnáno podle {source} (posun {moved:.0f} m)"
             else:
-                warnings.append("Polohu určuje jen GPS, může být o několik metrů vedle. Zkuste ji dorovnat.")
+                note = f"Automaticky umístěno podle {source}"
+            warnings = [w for w in warnings if "Video neobsahuje GPS" not in w and "natočení mapy z GPS" not in w]
+        elif sol.anchor:
+            warnings.append("Polohu určuje jen GPS, může být o několik metrů vedle. Zkuste ji dorovnat.")
         f.update(mosaic=m, place=place, gps=bool(sol.anchor), frames=len(sol.frames), warnings=warnings, note=note)
         if old:
             render.forget(self.dir(fid) / old["dir"])

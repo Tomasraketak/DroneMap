@@ -84,7 +84,9 @@ def create_app(store, version="", on_quit=lambda: None):
                 raise mosaic.MosaicError(f"Soubor {p} neexistuje.")
             info, track = mosaic.probe(p), telemetry.read_track(p)
             h = track.height[track.height > 5] if len(track) else []
+            loc = None if len(track) else telemetry.read_location(p)
             out.append({"path": p, "name": Path(p).name, "gps": len(track),
+                        "location": list(loc) if loc else None,
                         "altitude": float(sorted(h)[len(h) // 2]) if len(h) else None, **info})
         return jsonify(videos=out)
 

@@ -75,7 +75,10 @@ def render(sol, out_dir, progress=lambda f: None):
         raise MosaicError("Mozaika vychází nesmyslně velká, snímky se nepodařilo spolehlivě spojit.")
     bx0, bx1 = ext.real.min(1), ext.real.max(1)
     by0, by1 = ext.imag.min(1), ext.imag.max(1)
-    diag = math.hypot(fw, fh) * gsd
+    scale_a = np.abs(A)
+    diag_px = math.hypot(fw, fh)
+    # Při proměnlivé výšce letu preferujeme ostřejší (nižší) snímky, ale okraje se plynule prolínají.
+    res_pen = 0.15 * np.log(np.maximum(scale_a / gsd, 1e-3))
     cache = LRU(28, lambda i: imread(sol.frames[i].path))
     base = out_dir / "0"
     base.mkdir(parents=True, exist_ok=True)
@@ -89,13 +92,14 @@ def render(sol, out_dir, progress=lambda f: None):
         g = np.linspace(0, side, 17)
         grid = (ox + g)[None, :] + 1j * (oy + g)[:, None]
         z = (grid[None] - B[cand, None, None]) / A[cand, None, None]
-        # tolerance o jeden dílek mřížky, ať se neztratí snímek, který dlaždici jen lízne
-        inside = (np.abs(z.real) < fw / 2 + TILE / 12) & (np.abs(z.imag) < fh / 2 + TILE / 12)
-        dist = np.where(inside, np.abs(grid[None] - B[cand, None, None]), np.inf)
-        best = dist.min(0)
-        near = dist < best + diag * (6 / SHARP)
+        # tolerance o jeden dílek mřížky v pixelech každého snímku, ať nezmizí nízko letící snímky
+        pad_px = (TILE / 12) * gsd / np.maximum(scale_a[cand, None, None], 1e-9)
+        inside = (np.abs(z.real) < fw / 2 + pad_px) & (np.abs(z.imag) < fh / 2 + pad_px)
+        cost = np.where(inside, np.abs(z) / diag_px + res_pen[cand, None, None], np.inf)
+        best = cost.min(0)
+        near = cost < best + 6 / SHARP
         # Snímek blízko středu může mít v dlaždici okraj, proto ponechat i zálohu pod ním.
-        order = np.argsort(np.where(np.isfinite(dist), dist, 1e18), axis=0)[:3]
+        order = np.argsort(np.where(np.isfinite(cost), cost, 1e18), axis=0)[:3]
         use = near.any((1, 2))
         for layer in order:
             use[np.unique(layer)] = True
@@ -114,7 +118,7 @@ def render(sol, out_dir, progress=lambda f: None):
             edge = np.minimum(fw / 2 - np.abs(zz.real), fh / 2 - np.abs(zz.imag)).astype(np.float32)
             if edge.max() <= 1:
                 continue
-            d = (np.abs(Z - B[i]).astype(np.float32) - nearest) / diag
+            d = (np.abs(zz).astype(np.float32) / diag_px + float(res_pen[i])) - nearest
             w = np.clip((edge - 1) / (0.05 * fh), 0, 1) * np.exp(np.clip(-SHARP * d, -25, 25))
             inv = geo.affine(gsd / A[i], (complex(px[0], py[0]) - B[i]) / A[i] + complex(fw / 2 - 0.5, fh / 2 - 0.5))
             img = cv2.warpAffine(cache.get(i), inv, (TILE, TILE), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,

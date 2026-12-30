@@ -271,12 +271,14 @@ async function load(paths) {
     videos = (await api("probe", "POST", { paths })).videos.map((v) => ({ ...v, start: 0, end: v.duration }));
   } finally { $("pick").disabled = false; }
   $("videos").replaceChildren(...videos.map(videoRow));
-  const gps = videos.every((v) => v.gps), h = videos.find((v) => v.altitude)?.altitude;
+  const gps = videos.every((v) => v.gps), hasLoc = videos.some((v) => v.location), h = videos.find((v) => v.altitude)?.altitude;
   $("name").value ||= videos[0].name.replace(/\.\w+$/, "");
   $("height").value = h ? Math.round(h) : 100;
   $("gpsNote").textContent = gps
     ? "Video obsahuje GPS, mapa se umístí sama. Vzlet a přistání program vynechá podle výšky."
-    : "Video neobsahuje GPS. Mapa se položí doprostřed zobrazeného místa a na přesnou polohu ji doladíte. Zadejte co nejpřesnější výšku a ořízněte vzlet i přistání.";
+    : hasLoc
+      ? "Video obsahuje polohu startu, program zkusí mapu sám dorovnat podle satelitu. Ořízněte vzlet a přistání."
+      : "Video neobsahuje GPS. Program zkusí mapu dorovnat podle satelitu v zobrazeném okolí; zadejte přibližnou výšku a ořízněte vzlet i přistání.";
   $("settings").hidden = false;
   $("start").disabled = false;
 }
@@ -303,11 +305,11 @@ $("form").onsubmit = (e) => {
   formTry(async () => {
     $("start").disabled = true;
     try {
-      const c = map.getCenter(), gps = videos.every((v) => v.gps);
+      const c = map.getCenter(), gps = videos.every((v) => v.gps), hasLoc = videos.some((v) => v.location);
       await api("flights", "POST", { name: $("name").value, detail: +$("detail").value, centre: [c.lat, c.lng],
         height: +$("height").value || null, videos: videos.map(({ path, start, end }) => ({ path, start, end })) });
       $("dialog").close();
-      if (!gps && map.getZoom() < 13) toast("Mapa se položí doprostřed zobrazeného místa. Po dokončení ji přesuňte na místo letu.", 9000);
+      if (!gps && !hasLoc && map.getZoom() < 13) toast("Mapa se položí doprostřed zobrazeného místa. Po dokončení ji případně posuňte blíž.", 9000);
       await refresh();
     } finally { $("start").disabled = false; }
   })();
